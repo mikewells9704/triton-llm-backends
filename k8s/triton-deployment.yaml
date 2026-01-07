@@ -1,0 +1,150 @@
+# k8s/triton-deployment.yaml
+#
+# Deployment for Triton Inference Server with vLLM backend.
+#
+# Key components:
+# - Uses NVIDIA Triton container with vLLM backend pre-installed
+# - Mounts ConfigMap files for Triton/vLLM configuration
+# - Creates model directory structure before starting (mkdir fix for subPath mounts)
+# - Requests 1 GPU, 24-32GB memory
+# - Health probes with 5-minute initial delay (model loading takes time)
+#
+# Model directory structure required by Triton:
+#   /models/
+#     mistral/
+#       config.pbtxt      <- Triton model config
+#       1/                <- Version directory
+#         model.json      <- vLLM engine config
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: triton-vllm-mistral
+  namespace: triton-inference
+  labels:
+    app: triton-vllm
+spec:
+  replicas: 1
+  # Recreate strategy: terminate old pod before starting new one
+  # Required because we only have 1 GPU — RollingUpdate would deadlock
+  # waiting for a GPU that the old pod is still using
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: triton-vllm
+  template:
+    metadata:
+      labels:
+        app: triton-vllm
+    spec:
+      containers:
+        - name: triton-vllm
+          # NVIDIA Triton with vLLM backend pre-installed
+          # See: https://catalog.ngc.nvidia.com/orgs/nvidia/containers/tritonserver
+          image: nvcr.io/nvidia/tritonserver:24.10-vllm-python-py3
+          ports:
+            - containerPort: 8000
+              name: http        # REST API (inference + health)
+            - containerPort: 8001
+              name: grpc        # gRPC API (higher performance)
+            - containerPort: 8002
+              name: metrics     # Prometheus metrics
+          env:
+            # HuggingFace token for downloading gated models
+            - name: HUGGING_FACE_HUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: token
+            # Cache directory for downloaded model weights
+            - name: HF_HOME
+              value: /model-cache
+          # CRITICAL: Create model directories before starting Triton
+          # ConfigMap subPath mounts don't create parent directories automatically
+          # Without this, Triton fails with "failed to load all models"
+          command:
+            - sh
+            - -c
+            - |
+              mkdir -p /models/mistral/1
+              exec tritonserver --model-repository=/models --log-verbose=1 --log-info=true --log-warning=true --log-error=true
+          resources:
+            limits:
+              nvidia.com/gpu: "1"    # Request exactly 1 GPU
+              memory: "32Gi"         # Max memory (model + KV cache)
+              cpu: "8"
+            requests:
+              nvidia.com/gpu: "1"
+              memory: "24Gi"         # Minimum memory needed
+              cpu: "4"
+          volumeMounts:
+            # Triton model configuration (defines backend, instance count)
+            - name: model-config-pbtxt
+              mountPath: /models/mistral/config.pbtxt
+              subPath: config.pbtxt
+            # vLLM engine configuration (model name, GPU memory, etc.)
+            - name: model-config-json
+              mountPath: /models/mistral/1/model.json
+              subPath: model.json
+            # Cache for HuggingFace model downloads (ephemeral)
+            - name: model-cache
+              mountPath: /model-cache
+            # Shared memory for PyTorch/CUDA inter-process communication
+            - name: shm
+              mountPath: /dev/shm
+          securityContext:
+            capabilities:
+              add:
+                - IPC_LOCK       # Lock memory pages (prevents swapping)
+                - SYS_RESOURCE   # Increase resource limits
+          # Health probes - long initial delay because model loading takes 5-10 min
+          readinessProbe:
+            httpGet:
+              path: /v2/health/ready
+              port: 8000
+            initialDelaySeconds: 300   # 5 minutes for model download + load
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /v2/health/live
+              port: 8000
+            initialDelaySeconds: 300
+            periodSeconds: 15
+            timeoutSeconds: 5
+
+      volumes:
+        # ConfigMap volumes for Triton configuration files
+        - name: model-config-pbtxt
+          configMap:
+            name: triton-model-config
+            items:
+              - key: config.pbtxt
+                path: config.pbtxt
+        - name: model-config-json
+          configMap:
+            name: triton-model-config
+            items:
+              - key: model.json
+                path: model.json
+        # Ephemeral storage for HuggingFace model cache
+        # Model is re-downloaded on pod restart (consider EFS for persistence)
+        - name: model-cache
+          emptyDir:
+            sizeLimit: 50Gi
+        # Shared memory - required for PyTorch DataLoader and CUDA IPC
+        # Default /dev/shm is only 64MB, which causes crashes
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+
+      # Schedule only on GPU nodes
+      nodeSelector:
+        node-type: gpu
+      # Tolerate GPU node taints (if any)
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule

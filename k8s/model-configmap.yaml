@@ -1,0 +1,62 @@
+# k8s/model-configmap.yaml
+#
+# ConfigMap containing Triton and vLLM configuration files.
+#
+# These files define how Triton serves the model:
+# - config.pbtxt: Triton model configuration (backend, instances)
+# - model.json: vLLM engine configuration (model, memory, etc.)
+#
+# The vLLM backend auto-generates input/output tensor definitions,
+# so we only need minimal config.pbtxt settings.
+#
+# Reference: https://github.com/triton-inference-server/vllm_backend
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: triton-model-config
+  namespace: triton-inference
+data:
+  # config.pbtxt — Triton model configuration
+  #
+  # This tells Triton:
+  # - Which backend to use (vllm)
+  # - How many model instances to run (1)
+  # - Instance type (KIND_MODEL = let backend decide GPU placement)
+  #
+  # Note: We don't define inputs/outputs because vLLM auto-generates them:
+  # - text_input (string): The prompt
+  # - text_output (string): The generated response
+  # - stream (bool, optional): Enable streaming
+  # - sampling_parameters (string, optional): JSON with temp, max_tokens, etc.
+  config.pbtxt: |
+    backend: "vllm"
+
+    instance_group [
+      {
+        count: 1
+        kind: KIND_MODEL
+      }
+    ]
+
+  # model.json — vLLM engine configuration
+  #
+  # This configures the vLLM inference engine:
+  # - model: HuggingFace model ID to load
+  # - gpu_memory_utilization: Fraction of GPU memory for KV cache (0.85 = 85%)
+  # - max_model_len: Maximum sequence length (prompt + response)
+  # - dtype: Data type (auto = bf16 on Ampere+, fp16 otherwise)
+  # - tensor_parallel_size: Number of GPUs for tensor parallelism
+  #
+  # Tune gpu_memory_utilization based on your workload:
+  # - Higher = more concurrent requests, risk of OOM
+  # - Lower = fewer concurrent requests, more stable
+  model.json: |
+    {
+      "model": "mistralai/Mistral-7B-Instruct-v0.3",
+      "gpu_memory_utilization": 0.85,
+      "max_model_len": 8192,
+      "dtype": "auto",
+      "tensor_parallel_size": 1,
+      "disable_log_stats": false
+    }

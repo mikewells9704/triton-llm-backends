@@ -1,0 +1,30 @@
+# k8s/triton-service.yaml
+#
+# Internal-only service — no LoadBalancer, no public exposure.
+# Access via port-forward from bastion EC2 or directly from pods in the VPC.
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: triton-vllm-service
+  namespace: triton-inference
+  labels:
+    app: triton-vllm
+spec:
+  # ClusterIP: only accessible within the cluster
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+    - name: grpc
+      port: 8001
+      targetPort: 8001
+      protocol: TCP
+    - name: metrics
+      port: 8002
+      targetPort: 8002
+      protocol: TCP
+  selector:
+    app: triton-vllm

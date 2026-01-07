@@ -1,0 +1,22 @@
+# k8s/namespace.yaml
+#
+# A Namespace provides isolation for Kubernetes resources.
+# Think of it like a folder — resources in different namespaces
+# can have the same name without conflict.
+#
+# Benefits:
+# - Resource isolation (RBAC can restrict access per namespace)
+# - Resource quotas (limit CPU/memory per namespace)
+# - Easier cleanup (delete namespace = delete everything in it)
+# - Logical organization (separate dev/staging/prod)
+#
+# Usage: kubectl apply -f k8s/namespace.yaml
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: triton-inference
+  labels:
+    # Labels are key-value pairs for organizing and selecting resources
+    # You can filter resources: kubectl get all -l app=triton-vllm
+    app: triton-vllm

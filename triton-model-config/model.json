@@ -1,0 +1,8 @@
+{
+  "model": "mistralai/Mistral-7B-Instruct-v0.3",
+  "disable_log_stats": false,
+  "gpu_memory_utilization": 0.85,
+  "max_model_len": 8192,
+  "dtype": "auto",
+  "tensor_parallel_size": 1
+}

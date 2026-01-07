@@ -1,0 +1,148 @@
+# bastion/bastion-ec2.yaml
+#
+# CloudFormation template for a private bastion EC2 instance.
+# Access via AWS Session Manager (no SSH, no public IP).
+#
+# Usage:
+#   aws cloudformation deploy \
+#     --template-file bastion/bastion-ec2.yaml \
+#     --stack-name triton-bastion \
+#     --parameter-overrides VpcId=<vpc-id> SubnetId=<private-subnet-id> \
+#     --capabilities CAPABILITY_NAMED_IAM \
+#     --region us-east-2
+
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private bastion EC2 for accessing Triton inference API via Session Manager
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC ID (use the EKS cluster's VPC)
+  
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Private subnet ID (use one of the EKS private subnets)
+  
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    Description: EC2 instance type (t3.micro is sufficient for API calls)
+  
+  EKSClusterName:
+    Type: String
+    Default: mistral-inference-cluster
+    Description: Name of the EKS cluster to access
+
+Resources:
+  # IAM role for Session Manager access and EKS API calls
+  BastionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: triton-bastion-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Required for Session Manager connectivity
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        # Permissions for kubectl to discover and access EKS clusters
+        # Note: Kubernetes RBAC permissions are granted separately via
+        # eksctl create iamidentitymapping
+        - PolicyName: EKSAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - eks:DescribeCluster
+                  - eks:ListClusters
+                Resource: '*'
+      Tags:
+        - Key: Name
+          Value: triton-bastion-role
+
+  BastionInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref BastionRole
+
+  # Security group — no inbound rules needed (Session Manager uses outbound HTTPS)
+  # Outbound allows all traffic for SSM, kubectl, and curl to Triton
+  BastionSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Triton bastion - allows Session Manager and outbound access
+      VpcId: !Ref VpcId
+      # No inbound rules — Session Manager connects via outbound HTTPS to SSM endpoints
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Allow all outbound (needed for SSM endpoints, EKS API, and Triton)
+      Tags:
+        - Key: Name
+          Value: triton-bastion-sg
+
+  # EC2 instance — no public IP, no key pair (Session Manager only)
+  BastionInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref BastionInstanceProfile
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds:
+        - !Ref BastionSecurityGroup
+      # Amazon Linux 2023 — latest AMI via SSM parameter (auto-updates)
+      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-x86_64}}'
+      # No public IP — access via Session Manager only
+      # No key pair — SSH not needed with Session Manager
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -e
+          
+          # Install useful tools
+          dnf install -y jq curl
+          
+          # Install kubectl (latest stable version)
+          curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+          chmod +x kubectl
+          mv kubectl /usr/local/bin/
+          
+          # Verify installations
+          kubectl version --client
+          
+          echo "Bastion setup complete"
+          echo "Next steps:"
+          echo "  1. Add security group rules (see README)"
+          echo "  2. Create IAM identity mapping: eksctl create iamidentitymapping ..."
+          echo "  3. Connect: aws ssm start-session --target ${!INSTANCE_ID}"
+      Tags:
+        - Key: Name
+          Value: triton-bastion
+
+Outputs:
+  InstanceId:
+    Description: Bastion EC2 instance ID (use with Session Manager)
+    Value: !Ref BastionInstance
+  
+  SecurityGroupId:
+    Description: Bastion security group ID (add to EKS security group rules)
+    Value: !Ref BastionSecurityGroup
+  
+  RoleArn:
+    Description: Bastion IAM role ARN (use with eksctl create iamidentitymapping)
+    Value: !GetAtt BastionRole.Arn
+  
+  ConnectCommand:
+    Description: Command to connect via Session Manager
+    Value: !Sub 'aws ssm start-session --target ${BastionInstance} --region ${AWS::Region}'
+  
+  IAMIdentityMappingCommand:
+    Description: Command to grant Kubernetes access to the bastion role
+    Value: !Sub 'eksctl create iamidentitymapping --cluster ${EKSClusterName} --region ${AWS::Region} --arn ${BastionRole.Arn} --group system:masters --username bastion-admin'
